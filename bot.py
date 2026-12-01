@@ -8,8 +8,8 @@ from telegram.ext import ApplicationBuilder, CommandHandler, ContextTypes
 TOKEN = os.environ.get("BOT_TOKEN", "9244098296:AAGYOA-nyviRpl8oW0AvCR-OaPI2nkSA5KU").strip()
 
 SYMBOL = os.environ.get("TRADE_SYMBOL", "GC=F").strip()
-INTERVAL = os.environ.get("TRADE_INTERVAL", "15m").strip()
-CHECK_SECONDS = int(os.environ.get("CHECK_SECONDS", "300"))
+INTERVAL = os.environ.get("TRADE_INTERVAL", "5m").strip()
+CHECK_SECONDS = int(os.environ.get("CHECK_SECONDS", "120"))
 RR_RATIO = float(os.environ.get("RR_RATIO", "1.5"))
 
 subscribed_chats: set[int] = set()
@@ -30,8 +30,8 @@ def analyze_market(symbol: str, interval: str) -> dict | None:
     if len(close) < 30:
         return None
 
-    ema_fast = close.ewm(span=9, adjust=False).mean()
-    ema_slow = close.ewm(span=21, adjust=False).mean()
+    ema_fast = close.ewm(span=5, adjust=False).mean()
+    ema_slow = close.ewm(span=13, adjust=False).mean()
 
     delta = close.diff()
     gain = delta.where(delta > 0, 0.0).rolling(14).mean()
@@ -53,14 +53,14 @@ def analyze_market(symbol: str, interval: str) -> dict | None:
     sl = None
     tp = None
 
-    if fast_prev <= slow_prev and fast_now > slow_now and 45 <= rsi_now <= 68:
-        risk = max(last_close - recent_low, last_close * 0.0015)
+    if fast_prev <= slow_prev and fast_now > slow_now and 35 <= rsi_now <= 72:
+        risk = max(last_close - recent_low, last_close * 0.0012)
         signal = "BUY"
         sl = last_close - risk
         tp = last_close + (risk * RR_RATIO)
 
-    elif fast_prev >= slow_prev and fast_now < slow_now and 32 <= rsi_now <= 55:
-        risk = max(recent_high - last_close, last_close * 0.0015)
+    elif fast_prev >= slow_prev and fast_now < slow_now and 28 <= rsi_now <= 65:
+        risk = max(recent_high - last_close, last_close * 0.0012)
         signal = "SELL"
         sl = last_close + risk
         tp = last_close - (risk * RR_RATIO)
@@ -115,6 +115,7 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
         "📊 *Bot Segnali Attivo*\n\n"
         f"Asset: `{SYMBOL}` | Timeframe: `{INTERVAL}`\n"
+        f"Controllo automatico: ogni *{CHECK_SECONDS}s*\n"
         "Avvisi automatici: *ATTIVI*\n\n"
         f"{commands_text()}",
         parse_mode="Markdown",
@@ -149,9 +150,7 @@ async def asset_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
         "⚙️ *Configurazione Asset*\n\n"
         f"Attuale: `{SYMBOL}` su `{INTERVAL}`\n"
-        "Per cambiarlo su Render imposta nelle variabili d'ambiente:\n"
-        "• `TRADE_SYMBOL` (es. `GC=F` per l'oro)\n"
-        "• `TRADE_INTERVAL` (es. `5m`, `15m`, `1h`)",
+        "Controllo ogni: `120s` (2 minuti)",
         parse_mode="Markdown",
     )
 
