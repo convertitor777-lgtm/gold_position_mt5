@@ -95,6 +95,18 @@ def format_signal_message(data: dict) -> str:
     )
 
 
+def commands_text() -> str:
+    return (
+        "📋 *Comandi disponibili:*\n"
+        "• `/start` — attiva gli avvisi automatici in questa chat\n"
+        "• `/help` — mostra questa lista comandi\n"
+        "• `/scan` — analizza subito il mercato e cerca un setup\n"
+        "• `/status` — mostra asset, timeframe e stato avvisi\n"
+        "• `/asset` — mostra come cambiare asset o timeframe\n"
+        "• `/stop` — disattiva gli avvisi automatici in questa chat"
+    )
+
+
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message or not update.effective_chat:
         return
@@ -102,11 +114,44 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     subscribed_chats.add(chat_id)
     await update.message.reply_text(
         "📊 *Bot Segnali Attivo*\n\n"
-        f"Asset monitorato: `{SYMBOL}` (`{INTERVAL}`)\n"
-        "Riceverai qui i setup quando scattano le condizioni.\n\n"
-        "Comandi:\n"
-        "• `/scan` — controlla subito il mercato\n"
-        "• `/stop` — metti in pausa gli avvisi in questa chat",
+        f"Asset: `{SYMBOL}` | Timeframe: `{INTERVAL}`\n"
+        "Avvisi automatici: *ATTIVI*\n\n"
+        f"{commands_text()}",
+        parse_mode="Markdown",
+    )
+
+
+async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message:
+        return
+    await update.message.reply_text(commands_text(), parse_mode="Markdown")
+
+
+async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or not update.effective_chat:
+        return
+    is_active = update.effective_chat.id in subscribed_chats
+    stato = "ATTIVI ✅" if is_active else "PAUSA ⏸️"
+    await update.message.reply_text(
+        "📡 *Stato Bot*\n\n"
+        f"• *Asset:* `{SYMBOL}`\n"
+        f"• *Timeframe:* `{INTERVAL}`\n"
+        f"• *Controllo ogni:* `{CHECK_SECONDS}s`\n"
+        f"• *Rischio/Rendimento (RR):* `1:{RR_RATIO}`\n"
+        f"• *Avvisi chat:* {stato}",
+        parse_mode="Markdown",
+    )
+
+
+async def asset_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message:
+        return
+    await update.message.reply_text(
+        "⚙️ *Configurazione Asset*\n\n"
+        f"Attuale: `{SYMBOL}` su `{INTERVAL}`\n"
+        "Per cambiarlo su Render imposta nelle variabili d'ambiente:\n"
+        "• `TRADE_SYMBOL` (es. `GC=F` per l'oro)\n"
+        "• `TRADE_INTERVAL` (es. `5m`, `15m`, `1h`)",
         parse_mode="Markdown",
     )
 
@@ -115,7 +160,10 @@ async def stop_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message or not update.effective_chat:
         return
     subscribed_chats.discard(update.effective_chat.id)
-    await update.message.reply_text("⏸️ Avvisi automatici disattivati per questa chat. Usa /start per riattivarli.")
+    await update.message.reply_text(
+        "⏸️ *Avvisi automatici disattivati* per questa chat.\nUsa `/start` per riattivarli.",
+        parse_mode="Markdown",
+    )
 
 
 async def scan_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -130,7 +178,8 @@ async def scan_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             await update.message.reply_text(format_signal_message(setup), parse_mode="Markdown")
         else:
             await update.message.reply_text(
-                f"Nessun nuovo setup {SYMBOL} ({INTERVAL}) con i filtri attuali.",
+                f"Nessun nuovo setup `{SYMBOL}` (`{INTERVAL}`) con i filtri attuali.",
+                parse_mode="Markdown",
             )
     except Exception as exc:
         await update.message.reply_text(f"Errore durante l'analisi: `{exc}`", parse_mode="Markdown")
@@ -174,5 +223,15 @@ def main() -> None:
 
     app = ApplicationBuilder().token(TOKEN).post_init(post_init).build()
     app.add_handler(CommandHandler("start", start_cmd))
+    app.add_handler(CommandHandler("help", help_cmd))
+    app.add_handler(CommandHandler("status", status_cmd))
+    app.add_handler(CommandHandler("asset", asset_cmd))
     app.add_handler(CommandHandler("stop", stop_cmd))
-    app.
+    app.add_handler(CommandHandler("scan", scan_cmd))
+
+    print("Trading Signal Bot avviato!", flush=True)
+    app.run_polling(drop_pending_updates=True)
+
+
+if __name__ == "__main__":
+    main()
