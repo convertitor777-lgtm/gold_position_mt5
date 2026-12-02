@@ -19,15 +19,13 @@ from telegram.ext import (
 # ==========================================
 TOKEN = os.environ.get("BOT_TOKEN", "9244098296:AAGYOA-nyviRpl8oW0AvCR-OaPI2nkSA5KU").strip()
 
-# Simbolo e intervallo segnali
-SYMBOL = os.environ.get("TRADE_SYMBOL", "GC=F").strip()
+# Feed spot XAU/USD gratuito (restituisce prezzo spot come su MT5 senza API key)
+XAU_PRICE_URL = os.environ.get("XAU_PRICE_URL", "https://api.gold-api.com/price/XAU").strip()
+FALLBACK_SYMBOL = os.environ.get("TRADE_SYMBOL", "GC=F").strip()
 INTERVAL = os.environ.get("TRADE_INTERVAL", "1m").strip()
 CHECK_SECONDS = int(os.environ.get("CHECK_SECONDS", "60"))
 RR_RATIO = float(os.environ.get("RR_RATIO", "1.5"))
 ALLOW_NEGATIVE_RSI = os.environ.get("ALLOW_NEGATIVE_RSI", "true").lower() in ("1", "true", "yes", "si")
-
-# Feed XAU live (es. URL JSON che restituisce {"price": 3606.5}) e offset opzionale (es. -34.0)
-XAU_PRICE_URL = os.environ.get("XAU_PRICE_URL", "").strip()
 PRICE_OFFSET = float(os.environ.get("PRICE_OFFSET", "0.0"))
 
 # Invio messaggi ai gruppi ogni 5 minuti
@@ -45,9 +43,9 @@ waiting_for_text: bool = False
 
 
 # ==========================================
-# PREZZO XAU LIVE + ANALISI TECNICA
+# PREZZO SPOT XAU/USD GREZZO + INDICATORI
 # ==========================================
-def fetch_live_xau_price() -> float | None:
+def fetch_spot_xau_price() -> float | None:
     if not XAU_PRICE_URL:
         return None
     req = urllib.request.Request(
@@ -96,20 +94,20 @@ def get_market_snapshot(symbol: str, interval: str) -> dict | None:
     yf_close = float(close.iloc[-1])
     prev_close = float(close.iloc[-2])
 
-    live_xau = None
-    source_label = f"{symbol} (yfinance)"
+    spot_xau = None
+    source_label = f"{symbol} (fallback)"
     try:
-        fetched = fetch_live_xau_price()
+        fetched = fetch_spot_xau_price()
         if fetched is not None:
-            live_xau = fetched
-            source_label = "XAU/USD Live API"
+            spot_xau = fetched
+            source_label = "XAU/USD Spot Live"
     except Exception as exc:
-        print(f"Avviso fetch XAU_PRICE_URL: {exc}", flush=True)
+        print(f"Avviso feed spot XAU: {exc}", flush=True)
 
-    base_price = live_xau if live_xau is not None else yf_close
+    base_price = spot_xau if spot_xau is not None else yf_close
     current_price = base_price + PRICE_OFFSET
 
-    # Adatta EMA e livelli allo scarto rispetto all'ultima chiusura di riferimento
+    # Riallinea EMA e livelli al prezzo spot reale XAU/USD
     delta_shift = current_price - yf_close
     fast_now = float(ema_fast.iloc[-1]) + delta_shift
     slow_now = float(ema_slow.iloc[-1]) + delta_shift
@@ -143,7 +141,7 @@ def get_market_snapshot(symbol: str, interval: str) -> dict | None:
 
     return {
         "signal": signal,
-        "symbol": "XAU/USD" if live_xau is not None or PRICE_OFFSET != 0.0 else symbol,
+        "symbol": "XAU/USD",
         "source": source_label,
         "interval": interval,
         "entry": current_price,
@@ -228,15 +226,15 @@ def format_signal_message(data: dict, is_test: bool = False) -> str:
         f"📉 *RSI:* `{data['rsi']:.1f}` | *RR:* `1:{RR_RATIO}`\n"
         f"🕒 *Aggiornamento:* `{data['candle_time']}`\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"⚠️ _Segnale rapido (anche con valori negativi): verifica su MT5._"
+        f"⚠️ _Valore spot grezzo XAU/USD: verifica spread su MT5._"
     )
 
 
 def build_welcome_text() -> str:
     return (
-        "🤖 *GOLD & MT5 SIGNAL BOT PRO*\n"
+        "🤖 *GOLD XAU/USD SPOT SIGNAL BOT*\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
-        f"🏅 *Asset:* `XAU/USD` (`{SYMBOL}`) | ⏱ *TF:* `{INTERVAL}`\n"
+        f"🏅 *Asset:* `XAU/USD` (Spot Grezzo) | ⏱ *TF:* `{INTERVAL}`\n"
         f"🔄 *Segnali automatici:* ogni `{CHECK_SECONDS}s` (1 min)\n"
         f"📣 *Ripetitore gruppi:* ogni `{GROUP_INTERVAL_SECONDS}s` (5 min)\n"
         "🔔 *Avvisi automatici:* `ATTIVI ✅`\n\n"
@@ -249,12 +247,12 @@ def build_help_text() -> str:
         "📖 *GUIDA & COMANDI DISPONIBILI*\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
         "▶️ `/start` — Avvia il bot e attiva avvisi ogni 1 min\n"
-        "🔍 `/scan` — Invia subito un segnale aggiornato\n"
-        "📊 `/price` — Mostra prezzo XAU live, EMA 5/13 e RSI\n"
+        "🔍 `/scan` — Invia subito un segnale XAU/USD\n"
+        "📊 `/price` — Mostra prezzo spot XAU/USD, EMA e RSI\n"
         "📣 `/panel` — Apri pannello gruppi (invio ogni 5 min)\n"
         "🧪 `/test` — Invia un segnale di prova simulato\n"
         "📡 `/status` — Controlla stato avvisi e impostazioni\n"
-        "⚙️ `/asset` — Dettagli su simbolo, feed e frequenza\n"
+        "⚙️ `/asset` — Dettagli sul feed spot XAU/USD\n"
         "⏸️ `/stop` — Metti in pausa gli avvisi automatici\n"
         "❓ `/help` — Mostra questo menu di aiuto"
     )
@@ -263,12 +261,11 @@ def build_help_text() -> str:
 def build_status_text(chat_id: int) -> str:
     is_active = chat_id in subscribed_chats
     stato = "ATTIVI ✅" if is_active else "IN PAUSA ⏸️"
-    feed_mode = "XAU_PRICE_URL" if XAU_PRICE_URL else f"{SYMBOL} + offset {PRICE_OFFSET:+.2f}"
     return (
         "📡 *STATO SISTEMA*\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
         f"• *Avvisi chat:* {stato}\n"
-        f"• *Feed prezzo:* `{feed_mode}`\n"
+        f"• *Asset:* `XAU/USD` (Spot Grezzo)\n"
         f"• *Timeframe:* `{INTERVAL}`\n"
         f"• *Frequenza segnali:* ogni `{CHECK_SECONDS}s` (1 min)\n"
         f"• *RSI negativo attivo:* `{'SI' if ALLOW_NEGATIVE_RSI else 'NO'}`\n"
@@ -281,12 +278,11 @@ def build_asset_text() -> str:
     return (
         "⚙️ *CONFIGURAZIONE ASSET*\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
-        f"🏅 *Simbolo base:* `{SYMBOL}`\n"
-        f"🌐 *XAU_PRICE_URL:* `{'IMPOSTATO ✅' if XAU_PRICE_URL else 'NON IMPOSTATO'}`\n"
+        "🏅 *Asset:* `XAU/USD` (Oro Spot)\n"
+        f"🌐 *Endpoint Spot:* `{XAU_PRICE_URL}`\n"
         f"📐 *PRICE_OFFSET:* `{PRICE_OFFSET:+.2f}`\n"
         f"⏱ *Timeframe:* `{INTERVAL}`\n"
-        f"🔄 *Intervallo segnali:* `{CHECK_SECONDS}s` (1 min)\n"
-        f"📣 *Intervallo gruppi:* `{GROUP_INTERVAL_SECONDS}s` (5 min)"
+        f"🔄 *Intervallo segnali:* `{CHECK_SECONDS}s` (1 min)"
     )
 
 
@@ -389,9 +385,9 @@ async def test_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def price_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message:
         return
-    await update.message.reply_text("⏳ Recupero prezzo XAU live...")
+    await update.message.reply_text("⏳ Recupero prezzo spot XAU/USD...")
     try:
-        snap = await asyncio.to_thread(get_market_snapshot, SYMBOL, INTERVAL)
+        snap = await asyncio.to_thread(get_market_snapshot, FALLBACK_SYMBOL, INTERVAL)
         if not snap:
             await update.message.reply_text("⚠️ Dati di mercato non disponibili al momento.")
             return
@@ -414,9 +410,9 @@ async def scan_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message or not update.effective_chat:
         return
     subscribed_chats.add(update.effective_chat.id)
-    await update.message.reply_text("🔍 Scansione mercato in corso...")
+    await update.message.reply_text("🔍 Scansione XAU/USD in corso...")
     try:
-        snap = await asyncio.to_thread(get_market_snapshot, SYMBOL, INTERVAL)
+        snap = await asyncio.to_thread(get_market_snapshot, FALLBACK_SYMBOL, INTERVAL)
         if not snap:
             await update.message.reply_text("⚠️ Impossibile scaricare i dati ora.")
             return
@@ -553,7 +549,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         )
     elif data == "cmd_price":
         try:
-            snap = await asyncio.to_thread(get_market_snapshot, SYMBOL, INTERVAL)
+            snap = await asyncio.to_thread(get_market_snapshot, FALLBACK_SYMBOL, INTERVAL)
             if not snap:
                 await query.message.reply_text("⚠️ Dati non disponibili al momento.")
                 return
@@ -573,7 +569,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     elif data == "cmd_scan":
         subscribed_chats.add(chat_id)
         try:
-            snap = await asyncio.to_thread(get_market_snapshot, SYMBOL, INTERVAL)
+            snap = await asyncio.to_thread(get_market_snapshot, FALLBACK_SYMBOL, INTERVAL)
             if not snap:
                 await query.message.reply_text("⚠️ Dati non disponibili al momento.")
                 return
@@ -597,7 +593,7 @@ async def scanner_loop(app) -> None:
             continue
 
         try:
-            snap = await asyncio.to_thread(get_market_snapshot, SYMBOL, INTERVAL)
+            snap = await asyncio.to_thread(get_market_snapshot, FALLBACK_SYMBOL, INTERVAL)
             if not snap or not snap["signal"]:
                 continue
 
@@ -640,11 +636,11 @@ async def post_init(app) -> None:
         [
             BotCommand("start", "▶️ Avvia bot e attiva avvisi 1m"),
             BotCommand("scan", "🔍 Invia subito un segnale"),
-            BotCommand("price", "📊 Prezzo XAU live, EMA e RSI"),
+            BotCommand("price", "📊 Prezzo spot XAU/USD, EMA e RSI"),
             BotCommand("panel", "📣 Pannello gruppi (ogni 5m)"),
             BotCommand("test", "🧪 Invia segnale di prova"),
             BotCommand("status", "📡 Stato bot e impostazioni"),
-            BotCommand("asset", "⚙️ Dettagli asset e feed"),
+            BotCommand("asset", "⚙️ Dettagli feed spot XAU/USD"),
             BotCommand("stop", "⏸️ Metti in pausa gli avvisi"),
             BotCommand("help", "❓ Guida e lista comandi"),
         ]
