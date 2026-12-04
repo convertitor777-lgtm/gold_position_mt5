@@ -31,6 +31,7 @@ BOT_TOKEN = (
 ).strip()
 
 DEFAULT_OFFSET = float(os.getenv("DEFAULT_OFFSET", "1.0"))
+MAX_JUMP_ALLOWED = float(os.getenv("MAX_JUMP_ALLOWED", "15.0"))
 SL_POINTS = float(os.getenv("SL_POINTS", "4.0"))
 TP_POINTS = float(os.getenv("TP_POINTS", "6.0"))
 GROUP_CHAT_IDS_RAW = os.getenv("GROUP_CHAT_IDS", "").strip()
@@ -99,10 +100,11 @@ def compute_rsi(series: pd.Series, period: int = 14) -> float:
 
 
 def fetch_market_snapshot() -> dict:
+    # Usiamo solo GC=F (Gold Futures in USD) per evitare feed spot inversi o sballati
     candidates = [
         ("GC=F", "1m", "1d", "MT5 Feed Live 1m"),
         ("GC=F", "5m", "2d", "MT5 Feed Live 5m"),
-        ("XAUUSD=X", "5m", "2d", "MT5 Spot XAU/USD"),
+        ("GC=F", "15m", "5d", "MT5 Feed Live 15m"),
     ]
 
     last_error = None
@@ -126,8 +128,19 @@ def fetch_market_snapshot() -> dict:
             if close.empty:
                 continue
 
+            # Prendiamo l'ultimo valore reale per seguire subito su e giù senza ritardi
             raw_price = float(close.iloc[-1])
             if raw_price <= 0:
+                continue
+
+            prev_raw = STATE.get("last_raw_price")
+            if prev_raw is not None and abs(raw_price - prev_raw) > MAX_JUMP_ALLOWED:
+                logger.warning(
+                    "Sbalzo anomalo ignorato su %s: %.2f vs %.2f",
+                    ticker,
+                    raw_price,
+                    prev_raw,
+                )
                 continue
 
             ema5_val = float(close.ewm(span=5, adjust=False).mean().iloc[-1])
@@ -257,7 +270,7 @@ async def scan_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def sync_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not context.args:
         await update.message.reply_text(
-            "Usa `/sync <prezzo>` (es. `/sync 3774`).",
+            "Usa `/sync <prezzo>` (es. `/sync 3780`).",
             parse_mode="Markdown",
             reply_markup=MAIN_KEYBOARD,
         )
@@ -471,7 +484,7 @@ async def handle_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await price_cmd(update, context)
     elif text == "🎯 Calibra con MT5":
         await update.message.reply_text(
-            "🎯 Scrivi `/sync <prezzo>` (es. `/sync 3774`) per allineare l'offset.",
+            "🎯 Scrivi `/sync <prezzo>` (es. `/sync 3780`) per allineare l'offset.",
             parse_mode="Markdown",
             reply_markup=MAIN_KEYBOARD,
         )
