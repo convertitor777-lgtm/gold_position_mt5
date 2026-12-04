@@ -1,8 +1,10 @@
 import asyncio
 from collections import deque
 from datetime import datetime
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
+import threading
 import time
 import urllib.request
 from zoneinfo import ZoneInfo
@@ -22,7 +24,10 @@ from telegram.ext import (
 # ==========================================
 TOKEN = os.environ.get("BOT_TOKEN", "9244098296:AAGYOA-nyviRpl8oW0AvCR-OaPI2nkSA5KU").strip()
 PRIMARY_XAU_URL = os.environ.get("XAU_PRICE_URL", "https://api.gold-api.com/price/XAU").strip()
-BACKUP_XAU_URL = "https://data-asg.goldprice.org/dbXRates/USD"
+CURRENCY_XAU_URLS = [
+    "https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/xau.json",
+    "https://latest.currency-api.pages.dev/v1/currencies/xau.json",
+]
 
 CHECK_SECONDS = int(os.environ.get("CHECK_SECONDS", "60"))
 GROUP_INTERVAL_SECONDS = int(os.environ.get("GROUP_INTERVAL_SECONDS", "300"))
@@ -33,6 +38,7 @@ STATE_FILE = "bot_state.json"
 DEFAULT_OFFSET = float(os.environ.get("PRICE_OFFSET", "0.0"))
 DEFAULT_SL_POINTS = float(os.environ.get("SL_POINTS", "4.0"))
 DEFAULT_TP_POINTS = float(os.environ.get("TP_POINTS", "6.0"))
+FALLBACK_XAU_PRICE = float(os.environ.get("FALLBACK_XAU_PRICE", "0.0"))
 
 # Memoria tick live (ultimi 60 rilevamenti)
 live_ticks: deque[tuple[str, float]] = deque(maxlen=60)
@@ -55,6 +61,38 @@ state = {
 
 waiting_for_text: bool = False
 last_signal_signature: str | None = None
+
+
+# ==========================================
+# SERVER PORTA RENDER (SE WEB SERVICE)
+# ==========================================
+def start_health_server_if_web_service() -> None:
+    port_str = os.environ.get("PORT", "").strip()
+    if not port_str:
+        return
+    try:
+        port = int(port_str)
+    except ValueError:
+        return
+
+    class HealthHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(b"OK")
+
+        def log_message(self, format, *args):
+            return
+
+    def _serve():
+        try:
+            server = HTTPServer(("0.0.0.0", port), HealthHandler)
+            server.serve_forever()
+        except Exception as exc:
+            print(f"Avviso server porta {port}: {exc}", flush=True)
+
+    threading.Thread(target=_serve, daemon=True).start()
 
 
 # ==========================================
@@ -81,48 +119,82 @@ def save_state() -> None:
 
 
 # ==========================================
-# LETTURA PREZZO SPOT LIVE (ZERO DATI PASSATI)
+# LETTURA PREZZO SPOT LIVE (MULTI-FONTE)
 # ==========================================
-def _http_get_json(url: str) -> dict:
-    # Parametro anti-cache per ottenere sempre il tick istantaneo
-    sep = "&" if "?" in url else "?"
-    fresh_url = f"{url}{sep}_t={int(time.time() * 1000)}"
+def _http_get_text(url: str, add_cache_bust: bool = True) -> str:
+    if add_cache_bust:
+        sep = "&" if "?" in url else "?"
+        target_url = f"{url}{sep}_t={int(time.time() * 1000)}"
+    else:
+        target_url = url
+
     req = urllib.request.Request(
-        fresh_url,
+        target_url,
         headers={
-            "User-Agent": "Mozilla/5.0",
-            "Cache-Control": "no-cache, no-store, must-revalidate",
-            "Pragma": "no-cache",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+            "Accept": "application/json, text/plain, */*",
+            "Cache-Control": "no-cache",
         },
     )
     with urllib.request.urlopen(req, timeout=8) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+        return resp.read().decode("utf-8", errors="ignore").strip()
+
+
+def _extract_gold_price(obj, depth: int = 0) -> float | None:
+    if depth > 4 or obj is None:
+        return None
+    if isinstance(obj, (int, float)):
+        val = float(obj)
+        return val if 500 < val < 20000 else None
+    if isinstance(obj, dict):
+        for key in ("price", "last", "close", "xau_usd", "xauusd", "xauPrice", "bid", "ask", "value"):
+            if key in obj and obj[key] is not None:
+                try:
+                    val = float(obj[key])
+                    if 500 < val < 20000:
+                        return val
+                except (TypeError, ValueError):
+                    pass
+        for v in obj.values():
+            found = _extract_gold_price(v, depth + 1)
+            if found is not None:
+                return found
+    elif isinstance(obj, list):
+        for item in obj:
+            found = _extract_gold_price(item, depth + 1)
+            if found is not None:
+                return found
+    return None
 
 
 def fetch_raw_spot_xau() -> tuple[float | None, str]:
-    # 1. Prova feed primario (gold-api) con 2 tentativi rapidi
-    for _ in range(2):
-        try:
-            data = _http_get_json(PRIMARY_XAU_URL)
-            if isinstance(data, dict):
-                for key in ("price", "last", "close", "xau_usd", "bid", "ask"):
-                    if key in data and data[key] is not None:
-                        val = float(data[key])
-                        if val > 1000:
-                            return val, "XAU/USD Live Direct"
-        except Exception:
-            time.sleep(0.4)
+    if PRIMARY_XAU_URL:
+        for attempt in range(2):
+            try:
+                raw = _http_get_text(PRIMARY_XAU_URL, add_cache_bust=True)
+                data = json.loads(raw)
+                val = _extract_gold_price(data)
+                if val is not None:
+                    return val, "XAU/USD Live Primary"
+            except Exception as exc:
+                print(f"Feed primario tentativo {attempt + 1}: {exc}", flush=True)
+                time.sleep(0.3)
 
-    # 2. Fallback secondario live (goldprice.org)
-    try:
-        data = _http_get_json(BACKUP_XAU_URL)
-        items = data.get("items") if isinstance(data, dict) else None
-        if isinstance(items, list) and items:
-            val = float(items[0].get("xauPrice", 0))
-            if val > 1000:
-                return val, "XAU/USD Live Backup"
-    except Exception as exc:
-        print(f"Errore feed backup XAU: {exc}", flush=True)
+    for idx, fx_url in enumerate(CURRENCY_XAU_URLS, start=1):
+        try:
+            raw = _http_get_text(fx_url, add_cache_bust=False)
+            data = json.loads(raw)
+            if isinstance(data, dict):
+                xau_block = data.get("xau")
+                if isinstance(xau_block, dict) and "usd" in xau_block:
+                    val = float(xau_block["usd"])
+                    if 500 < val < 20000:
+                        return val, f"XAU/USD Live FX #{idx}"
+        except Exception as exc:
+            print(f"Errore feed FX #{idx}: {exc}", flush=True)
+
+    if FALLBACK_XAU_PRICE > 500:
+        return FALLBACK_XAU_PRICE, "XAU/USD Manual Fallback"
 
     return None, "OFFLINE"
 
@@ -138,7 +210,7 @@ def compute_ema(values: list[float], period: int) -> float:
 
 
 def compute_rsi(values: list[float], period: int = 14) -> float:
-    if len(values) < 3:
+    if len(values) < 2:
         return 0.0
     subset = values[-(period + 1):]
     gains = []
@@ -151,10 +223,12 @@ def compute_rsi(values: list[float], period: int = 14) -> float:
         else:
             gains.append(0.0)
             losses.append(abs(diff))
+    if not gains:
+        return 0.0
     avg_gain = sum(gains) / len(gains)
     avg_loss = sum(losses) / len(losses)
     if avg_loss == 0:
-        return 35.0
+        return 25.0 if avg_gain > 0 else 0.0
     rs = avg_gain / avg_loss
     rsi_standard = 100 - (100 / (1 + rs))
     return round(rsi_standard - 50.0, 1)
@@ -172,11 +246,9 @@ def get_live_market_snapshot() -> dict | None:
     offset = float(state.get("price_offset", 0.0))
     live_price = round(raw_price + offset, 2)
 
-    # Registra il tick live nella serie storica
     live_ticks.append((now_str, live_price))
     prices = [p for _, p in live_ticks]
 
-    # Calcola indicatori sui tick reali raccolti
     ema_fast = round(compute_ema(prices[-15:], 5), 2)
     ema_slow = round(compute_ema(prices[-30:], 13), 2)
     rsi_val = compute_rsi(prices, 14)
@@ -184,9 +256,9 @@ def get_live_market_snapshot() -> dict | None:
     prev_price = prices[-2] if len(prices) >= 2 else live_price
     delta_tick = round(live_price - prev_price, 2)
 
-    if ema_fast > ema_slow or delta_tick > 0:
+    if delta_tick > 0 or ema_fast > ema_slow:
         signal = "BUY"
-    elif ema_fast < ema_slow or delta_tick < 0:
+    elif delta_tick < 0 or ema_fast < ema_slow:
         signal = "SELL"
     else:
         signal = "BUY"
@@ -330,14 +402,29 @@ def format_signal_message(data: dict) -> str:
     )
 
 
+def format_price_message(data: dict) -> str:
+    offset = float(state.get("price_offset", 0.0))
+    return (
+        f"💵 *QUOTAZIONE LIVE — XAU/USD*\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"🎯 *Prezzo MT5 (allineato):* `{data['entry']:.2f}`\n"
+        f"🌐 *Prezzo Grezzo Feed:* `{data['raw_price']:.2f}` (Offset `{offset:+.2f}`)\n"
+        f"📊 *Direzione:* {data['trend']} (`{data['delta_tick']:+.2f}`)\n"
+        f"⚡ *EMA 5/13:* `{data['ema_fast']:.2f}` / `{data['ema_slow']:.2f}`\n"
+        f"📉 *RSI Live:* `{data['rsi']:.1f}`\n"
+        f"📡 *Fonte:* `{data['source']}`\n"
+        f"🕒 *Ora Reale (IT):* `{data['timestamp']}`"
+    )
+
+
 def build_welcome_text() -> str:
     offset = float(state.get("price_offset", 0.0))
     return (
         "🤖 *XAU/USD LIVE MT5 SIGNAL BOT PRO*\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
-        f"💵 *Feed:* `100% Spot Live` (zero candele vecchie)\n"
+        f"💵 *Feed:* `Multi-Fonte Live` (zero candele vecchie)\n"
         f"🎯 *Offset MT5:* `{offset:+.2f}` | *SL/TP:* `{state['sl_points']}` / `{state['tp_points']}` pt\n"
-        f"🔄 *Scansione Live:* ogni `{CHECK_SECONDS}s` | *Gruppi:* ogni `{GROUP_INTERVAL_SECONDS}s`\n\n"
+        f"🔄 *Loop Segnali:* ogni `{CHECK_SECONDS}s` | *Gruppi:* ogni `{GROUP_INTERVAL_SECONDS}s`\n\n"
         "💡 *Tip rapido:* Se MT5 segna es. `3728.50`, invia `/sync 3728.50` per allineare il prezzo al centesimo!"
     )
 
@@ -352,7 +439,7 @@ def build_help_text() -> str:
         "📐 `/offset +4.0` — Imposta manualmente lo scarto punti\n"
         "🛡️ `/risk 4.0 6.0` — Imposta punti Stop Loss e Take Profit\n"
         "📣 `/panel` — Apri pannello gruppi (invio ogni 5 min)\n"
-        "📈 `/stats` — Stato system, tick raccolti e invii gruppi\n"
+        "📈 `/stats` — Stato sistema, tick raccolti e invii gruppi\n"
         "▶️ `/start` — Attiva segnali automatici ogni minuto\n"
         "⏸️ `/stop` — Metti in pausa i segnali automatici"
     )
@@ -445,9 +532,9 @@ async def sync_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     try:
         mt5_price = float(context.args[0].replace(",", "."))
-        raw_price, source = await asyncio.to_thread(fetch_raw_spot_xau)
+        raw_price, _ = await asyncio.to_thread(fetch_raw_spot_xau)
         if raw_price is None:
-            await update.message.reply_text("⚠️ Feed spot momentaneamente non raggiungibile, riprova tra 5 secondi.")
+            await update.message.reply_text("⚠️ Feed non raggiungibile ora, riprova tra qualche secondo.")
             return
         new_offset = round(mt5_price - raw_price, 2)
         state["price_offset"] = new_offset
@@ -520,19 +607,16 @@ async def price_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     snap = await asyncio.to_thread(get_live_market_snapshot)
     if not snap:
-        await update.message.reply_text("⚠️ Impossibile leggere il prezzo spot in questo secondo, riprova.")
+        await update.message.reply_text(
+            "⚠️ Feed spot temporaneamente non disponibile. Controlla i Logs su Render o imposta `FALLBACK_XAU_PRICE`.",
+            reply_markup=main_keyboard(),
+        )
         return
-    msg = (
-        f"💵 *QUOTAZIONE LIVE — XAU/USD*\n"
-        f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"🎯 *Prezzo MT5 (allineato):* `{snap['entry']:.2f}`\n"
-        f"🌐 *Prezzo Grezzo Spot:* `{snap['raw_price']:.2f}` (Offset `{state['price_offset']:+.2f}`)\n"
-        f"📊 *Direzione:* {snap['trend']} (`{snap['delta_tick']:+.2f}`)\n"
-        f"⚡ *EMA 5/13:* `{snap['ema_fast']:.2f}` / `{snap['ema_slow']:.2f}`\n"
-        f"📉 *RSI Live:* `{snap['rsi']:.1f}`\n"
-        f"🕒 *Ora Reale (IT):* `{snap['timestamp']}`"
+    await update.message.reply_text(
+        format_price_message(snap),
+        parse_mode="Markdown",
+        reply_markup=main_keyboard(),
     )
-    await update.message.reply_text(msg, parse_mode="Markdown", reply_markup=main_keyboard())
 
 
 async def scan_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -544,7 +628,10 @@ async def scan_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         save_state()
     snap = await asyncio.to_thread(get_live_market_snapshot)
     if not snap:
-        await update.message.reply_text("⚠️ Feed spot temporaneamente non disponibile, riprova tra poco.")
+        await update.message.reply_text(
+            "⚠️ Impossibile leggere il prezzo live in questo momento. Controlla i Logs su Render.",
+            reply_markup=main_keyboard(),
+        )
         return
     await update.message.reply_text(
         format_signal_message(snap),
@@ -560,7 +647,7 @@ async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     msg = (
         "📈 *STATO & TELEMETRIA BOT PRO*\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
-        f"• *Segnali Live 1m:* {'ATTIVI ✅' if is_sub else 'IN PAUSA ⏸️'}\n"
+        f"• *Loop Segnali 1m:* {'ATTIVI ✅' if is_sub else 'IN PAUSA ⏸️'}\n"
         f"• *Tick live in memoria:* `{len(live_ticks)}/60`\n"
         f"• *Offset MT5:* `{state['price_offset']:+.2f}`\n"
         f"• *SL / TP:* `{state['sl_points']} pt` / `{state['tp_points']} pt`\n"
@@ -726,7 +813,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             parse_mode="Markdown",
         )
     elif data == "cmd_start":
-        await query.answer("Segnali live attivi")
+        await query.answer("Loop segnali 1m attivo")
         if chat_id not in state["subscribed_chats"]:
             state["subscribed_chats"].append(chat_id)
             save_state()
@@ -736,7 +823,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             reply_markup=main_keyboard(),
         )
     elif data == "cmd_stop":
-        await query.answer("Segnali live in pausa")
+        await query.answer("Loop segnali 1m in pausa")
         if chat_id in state["subscribed_chats"]:
             state["subscribed_chats"].remove(chat_id)
             save_state()
@@ -751,7 +838,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         msg = (
             "📈 *STATO & TELEMETRIA BOT PRO*\n"
             "━━━━━━━━━━━━━━━━━━━━\n"
-            f"• *Segnali Live 1m:* {'ATTIVI ✅' if is_sub else 'IN PAUSA ⏸️'}\n"
+            f"• *Loop Segnali 1m:* {'ATTIVI ✅' if is_sub else 'IN PAUSA ⏸️'}\n"
             f"• *Tick live in memoria:* `{len(live_ticks)}/60`\n"
             f"• *Offset MT5:* `{state['price_offset']:+.2f}`\n"
             f"• *SL / TP:* `{state['sl_points']} pt` / `{state['tp_points']} pt`\n"
@@ -769,30 +856,30 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             reply_markup=main_keyboard(),
         )
     elif data == "cmd_price":
-        await query.answer()
+        await query.answer("Lettura prezzo live...")
         snap = await asyncio.to_thread(get_live_market_snapshot)
         if not snap:
-            await query.message.reply_text("⚠️ Feed spot temporaneamente non disponibile.")
+            await query.message.reply_text(
+                "⚠️ Feed spot temporaneamente non disponibile. Controlla i Logs su Render.",
+                reply_markup=main_keyboard(),
+            )
             return
-        msg = (
-            f"💵 *QUOTAZIONE LIVE — XAU/USD*\n"
-            f"━━━━━━━━━━━━━━━━━━━━\n"
-            f"🎯 *Prezzo MT5 (allineato):* `{snap['entry']:.2f}`\n"
-            f"🌐 *Prezzo Grezzo Spot:* `{snap['raw_price']:.2f}` (Offset `{state['price_offset']:+.2f}`)\n"
-            f"📊 *Direzione:* {snap['trend']} (`{snap['delta_tick']:+.2f}`)\n"
-            f"⚡ *EMA 5/13:* `{snap['ema_fast']:.2f}` / `{snap['ema_slow']:.2f}`\n"
-            f"📉 *RSI Live:* `{snap['rsi']:.1f}`\n"
-            f"🕒 *Ora Reale (IT):* `{snap['timestamp']}`"
+        await query.message.reply_text(
+            format_price_message(snap),
+            parse_mode="Markdown",
+            reply_markup=main_keyboard(),
         )
-        await query.message.reply_text(msg, parse_mode="Markdown", reply_markup=main_keyboard())
     elif data == "cmd_scan":
-        await query.answer()
+        await query.answer("Generazione segnale live...")
         if chat_id not in state["subscribed_chats"]:
             state["subscribed_chats"].append(chat_id)
             save_state()
         snap = await asyncio.to_thread(get_live_market_snapshot)
         if not snap:
-            await query.message.reply_text("⚠️ Feed spot temporaneamente non disponibile.")
+            await query.message.reply_text(
+                "⚠️ Impossibile generare segnale live ora. Controlla i Logs su Render.",
+                reply_markup=main_keyboard(),
+            )
             return
         await query.message.reply_text(
             format_signal_message(snap),
@@ -848,7 +935,7 @@ async def broadcast_worker(app) -> None:
 async def post_init(app) -> None:
     await app.bot.set_my_commands(
         [
-            BotCommand("start", "▶️ Avvia bot e attiva segnali live 1m"),
+            BotCommand("start", "▶️ Avvia bot e attiva loop segnali 1m"),
             BotCommand("scan", "⚡ Genera subito segnale sul prezzo live"),
             BotCommand("price", "💵 Prezzo XAU/USD istantaneo"),
             BotCommand("sync", "🎯 Allinea al centesimo col prezzo MT5"),
@@ -856,7 +943,7 @@ async def post_init(app) -> None:
             BotCommand("risk", "🛡️ Imposta punti Stop Loss e Take Profit"),
             BotCommand("panel", "📣 Pannello gruppi (ogni 5m)"),
             BotCommand("stats", "📈 Telemetria e stato bot"),
-            BotCommand("stop", "⏸️ Metti in pausa i segnali"),
+            BotCommand("stop", "⏸️ Metti in pausa il loop segnali"),
             BotCommand("help", "❓ Guida comandi"),
         ]
     )
@@ -866,6 +953,7 @@ async def post_init(app) -> None:
 
 def main() -> None:
     load_state()
+    start_health_server_if_web_service()
     if not TOKEN:
         raise RuntimeError("Token Telegram mancante.")
 
