@@ -34,16 +34,13 @@ GROUP_INTERVAL_SECONDS = int(os.environ.get("GROUP_INTERVAL_SECONDS", "300"))
 TIMEZONE = ZoneInfo("Europe/Rome")
 STATE_FILE = "bot_state.json"
 
-# Parametri operativi MT5 (in punti XAU/USD)
-DEFAULT_OFFSET = float(os.environ.get("PRICE_OFFSET", "0.0"))
 DEFAULT_SL_POINTS = float(os.environ.get("SL_POINTS", "4.0"))
 DEFAULT_TP_POINTS = float(os.environ.get("TP_POINTS", "6.0"))
 FALLBACK_XAU_PRICE = float(os.environ.get("FALLBACK_XAU_PRICE", "0.0"))
 
-# Memoria tick live (ultimi 60 rilevamenti)
 live_ticks: deque[tuple[str, float]] = deque(maxlen=60)
+state_lock = threading.Lock()
 
-# Stato persistente del bot
 state = {
     "subscribed_chats": [],
     "known_groups": {},
@@ -51,7 +48,7 @@ state = {
     "broadcast_text": None,
     "broadcast_active": False,
     "pro_format_enabled": True,
-    "price_offset": DEFAULT_OFFSET,
+    "price_offset": 0.0,
     "sl_points": DEFAULT_SL_POINTS,
     "tp_points": DEFAULT_TP_POINTS,
     "total_group_sends": 0,
@@ -99,27 +96,46 @@ def start_health_server_if_web_service() -> None:
 # SALVATAGGIO / CARICAMENTO STATO
 # ==========================================
 def load_state() -> None:
-    if not os.path.exists(STATE_FILE):
-        return
-    try:
-        with open(STATE_FILE, "r", encoding="utf-8") as f:
-            saved = json.load(f)
-        if isinstance(saved, dict):
-            state.update(saved)
-    except Exception as exc:
-        print(f"Avviso caricamento stato: {exc}", flush=True)
+    with state_lock:
+        if not os.path.exists(STATE_FILE):
+            return
+        try:
+            with open(STATE_FILE, "r", encoding="utf-8") as f:
+                saved = json.load(f)
+            if isinstance(saved, dict):
+                state.update(saved)
+                state["price_offset"] = float(state.get("price_offset", 0.0))
+                state["sl_points"] = float(state.get("sl_points", DEFAULT_SL_POINTS))
+                state["tp_points"] = float(state.get("tp_points", DEFAULT_TP_POINTS))
+        except Exception as exc:
+            print(f"Avviso caricamento stato: {exc}", flush=True)
 
 
 def save_state() -> None:
-    try:
-        with open(STATE_FILE, "w", encoding="utf-8") as f:
-            json.dump(state, f, ensure_ascii=False, indent=2)
-    except Exception as exc:
-        print(f"Avviso salvataggio stato: {exc}", flush=True)
+    with state_lock:
+        try:
+            with open(STATE_FILE, "w", encoding="utf-8") as f:
+                json.dump(state, f, ensure_ascii=False, indent=2)
+        except Exception as exc:
+            print(f"Avviso salvataggio stato: {exc}", flush=True)
+
+
+def get_offset() -> float:
+    with state_lock:
+        return round(float(state.get("price_offset", 0.0)), 2)
+
+
+def set_offset(new_offset: float) -> float:
+    val = round(float(new_offset), 2)
+    with state_lock:
+        state["price_offset"] = val
+    save_state()
+    print(f"[OFFSET] Impostato a {val:+.2f}", flush=True)
+    return val
 
 
 # ==========================================
-# LETTURA PREZZO SPOT LIVE (MULTI-FONTE)
+# LETTURA PREZZO SPOT LIVE
 # ==========================================
 def _http_get_text(url: str, add_cache_bust: bool = True) -> str:
     if add_cache_bust:
@@ -175,7 +191,7 @@ def fetch_raw_spot_xau() -> tuple[float | None, str]:
                 data = json.loads(raw)
                 val = _extract_gold_price(data)
                 if val is not None:
-                    return val, "XAU/USD Live Primary"
+                    return round(val, 2), "XAU/USD Live Primary"
             except Exception as exc:
                 print(f"Feed primario tentativo {attempt + 1}: {exc}", flush=True)
                 time.sleep(0.3)
@@ -189,12 +205,12 @@ def fetch_raw_spot_xau() -> tuple[float | None, str]:
                 if isinstance(xau_block, dict) and "usd" in xau_block:
                     val = float(xau_block["usd"])
                     if 500 < val < 20000:
-                        return val, f"XAU/USD Live FX #{idx}"
+                        return round(val, 2), f"XAU/USD Live FX #{idx}"
         except Exception as exc:
             print(f"Errore feed FX #{idx}: {exc}", flush=True)
 
     if FALLBACK_XAU_PRICE > 500:
-        return FALLBACK_XAU_PRICE, "XAU/USD Manual Fallback"
+        return round(FALLBACK_XAU_PRICE, 2), "XAU/USD Manual Fallback"
 
     return None, "OFFLINE"
 
@@ -243,7 +259,7 @@ def get_live_market_snapshot() -> dict | None:
     now_str = now_rome.strftime("%H:%M:%S")
     full_time_str = now_rome.strftime("%d/%m/%Y %H:%M:%S")
 
-    offset = float(state.get("price_offset", 0.0))
+    offset = get_offset()
     live_price = round(raw_price + offset, 2)
 
     live_ticks.append((now_str, live_price))
@@ -263,8 +279,9 @@ def get_live_market_snapshot() -> dict | None:
     else:
         signal = "BUY"
 
-    sl_pts = float(state.get("sl_points", DEFAULT_SL_POINTS))
-    tp_pts = float(state.get("tp_points", DEFAULT_TP_POINTS))
+    with state_lock:
+        sl_pts = float(state.get("sl_points", DEFAULT_SL_POINTS))
+        tp_pts = float(state.get("tp_points", DEFAULT_TP_POINTS))
 
     if signal == "BUY":
         sl = round(live_price - sl_pts, 2)
@@ -282,6 +299,7 @@ def get_live_market_snapshot() -> dict | None:
         "symbol": "XAU/USD",
         "source": source,
         "raw_price": round(raw_price, 2),
+        "offset": offset,
         "entry": live_price,
         "sl": sl,
         "tp": tp,
@@ -325,10 +343,11 @@ def main_keyboard() -> InlineKeyboardMarkup:
 
 
 def build_selector_keyboard() -> InlineKeyboardMarkup:
-    known_groups: dict = state["known_groups"]
-    selected_groups: set = set(state["selected_groups"])
-    broadcast_active: bool = bool(state["broadcast_active"])
-    pro_format_enabled: bool = bool(state["pro_format_enabled"])
+    with state_lock:
+        known_groups: dict = dict(state["known_groups"])
+        selected_groups: set = set(state["selected_groups"])
+        broadcast_active: bool = bool(state["broadcast_active"])
+        pro_format_enabled: bool = bool(state["pro_format_enabled"])
 
     rows = []
     for gid_str, title in known_groups.items():
@@ -367,48 +386,54 @@ def build_selector_keyboard() -> InlineKeyboardMarkup:
 
 
 def build_panel_text() -> str:
-    broadcast_text = state["broadcast_text"]
-    preview = broadcast_text if broadcast_text else "Nessun testo impostato"
-    stato = "ATTIVO (ogni 5 min) 🟢" if state["broadcast_active"] else "FERMO 🔴"
-    fmt_stato = "ATTIVO ✨" if state["pro_format_enabled"] else "TESTO PURO 📝"
+    with state_lock:
+        broadcast_text = state["broadcast_text"]
+        preview = broadcast_text if broadcast_text else "Nessun testo impostato"
+        stato = "ATTIVO (ogni 5 min) 🟢" if state["broadcast_active"] else "FERMO 🔴"
+        fmt_stato = "ATTIVO ✨" if state["pro_format_enabled"] else "TESTO PURO 📝"
+        sel_count = len(state["selected_groups"])
+        tot_count = len(state["known_groups"])
+        sends = state["total_group_sends"]
+        errs = state["total_group_errors"]
+        last_send = state["last_group_send_time"]
+
     return (
         f"📣 Pannello Invio Gruppi PRO\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"• Stato: {stato}\n"
-        f"• Gruppi selezionati: {len(state['selected_groups'])}/{len(state['known_groups'])}\n"
+        f"• Gruppi selezionati: {sel_count}/{tot_count}\n"
         f"• Intervallo: {GROUP_INTERVAL_SECONDS}s (5 min)\n"
         f"• Formato messaggio: {fmt_stato}\n"
-        f"• Invii riusciti: {state['total_group_sends']} | Errori: {state['total_group_errors']}\n"
-        f"• Ultimo invio: {state['last_group_send_time']}\n"
+        f"• Invii riusciti: {sends} | Errori: {errs}\n"
+        f"• Ultimo invio: {last_send}\n"
         f"• Testo attuale:\n{preview}"
     )
 
 
 def format_signal_message(data: dict) -> str:
     icon = "🟢" if data["signal"] == "BUY" else "🔴"
-    offset = float(state.get("price_offset", 0.0))
     return (
         f"{icon} *SEGNALE LIVE {data['signal']} — XAU/USD*\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"🎯 *Ingresso Immediato:* `{data['entry']:.2f}`\n"
+        f"🎯 *Ingresso MT5:* `{data['entry']:.2f}`\n"
+        f"🌐 *Grezzo Feed:* `{data['raw_price']:.2f}` (Offset `{data['offset']:+.2f}`)\n"
         f"🛑 *Stop Loss (SL):* `{data['sl']:.2f}` (`-{data['sl_pts']:.1f} pt`)\n"
         f"✅ *Take Profit (TP):* `{data['tp']:.2f}` (`+{data['tp_pts']:.1f} pt`)\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"📊 *Trend:* {data['trend']} (`{data['delta_tick']:+.2f}`)\n"
         f"⚡ *EMA 5/13 Live:* `{data['ema_fast']:.2f}` / `{data['ema_slow']:.2f}`\n"
         f"📉 *RSI Live:* `{data['rsi']:.1f}` | *RR:* `1:{data['rr']}`\n"
-        f"🌐 *Feed:* `{data['source']}` (Offset `{offset:+.2f}`)\n"
+        f"📡 *Fonte:* `{data['source']}`\n"
         f"🕒 *Ora Reale (IT):* `{data['timestamp']}`"
     )
 
 
 def format_price_message(data: dict) -> str:
-    offset = float(state.get("price_offset", 0.0))
     return (
         f"💵 *QUOTAZIONE LIVE — XAU/USD*\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"🎯 *Prezzo MT5 (allineato):* `{data['entry']:.2f}`\n"
-        f"🌐 *Prezzo Grezzo Feed:* `{data['raw_price']:.2f}` (Offset `{offset:+.2f}`)\n"
+        f"🌐 *Prezzo Grezzo Feed:* `{data['raw_price']:.2f}` (Offset `{data['offset']:+.2f}`)\n"
         f"📊 *Direzione:* {data['trend']} (`{data['delta_tick']:+.2f}`)\n"
         f"⚡ *EMA 5/13:* `{data['ema_fast']:.2f}` / `{data['ema_slow']:.2f}`\n"
         f"📉 *RSI Live:* `{data['rsi']:.1f}`\n"
@@ -418,14 +443,17 @@ def format_price_message(data: dict) -> str:
 
 
 def build_welcome_text() -> str:
-    offset = float(state.get("price_offset", 0.0))
+    offset = get_offset()
+    with state_lock:
+        sl_p = state["sl_points"]
+        tp_p = state["tp_points"]
     return (
         "🤖 *XAU/USD LIVE MT5 SIGNAL BOT PRO*\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
-        f"💵 *Feed:* `Multi-Fonte Live` (zero candele vecchie)\n"
-        f"🎯 *Offset MT5:* `{offset:+.2f}` | *SL/TP:* `{state['sl_points']}` / `{state['tp_points']}` pt\n"
+        f"💵 *Feed:* `Multi-Fonte Live` + `Offset MT5`\n"
+        f"🎯 *Offset Attivo:* `{offset:+.2f}` | *SL/TP:* `{sl_p}` / `{tp_p}` pt\n"
         f"🔄 *Loop Segnali:* ogni `{CHECK_SECONDS}s` | *Gruppi:* ogni `{GROUP_INTERVAL_SECONDS}s`\n\n"
-        "💡 *Tip rapido:* Se MT5 segna es. `3728.50`, invia `/sync 3728.50` per allineare il prezzo al centesimo!"
+        "💡 *Allineamento rapido:* Scrivi `/sync PREZZO_MT5` (es. `/sync 3761.00`) oppure `/offset +30.0`."
     )
 
 
@@ -434,9 +462,9 @@ def build_help_text() -> str:
         "📖 *COMANDI & FUNZIONI PRO*\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
         "⚡ `/scan` — Genera subito un segnale sul prezzo live\n"
-        "💵 `/price` — Leggi il prezzo istantaneo XAU/USD\n"
-        "🎯 `/sync 3728.50` — Allinea automaticamente il bot al prezzo MT5\n"
-        "📐 `/offset +4.0` — Imposta manualmente lo scarto punti\n"
+        "💵 `/price` — Mostra prezzo grezzo feed, offset e prezzo MT5\n"
+        "🎯 `/sync 3761.00` — Calcola e salva l'offset esatto su MT5\n"
+        "📐 `/offset +30.0` — Imposta manualmente l'offset punti\n"
         "🛡️ `/risk 4.0 6.0` — Imposta punti Stop Loss e Take Profit\n"
         "📣 `/panel` — Apri pannello gruppi (invio ogni 5 min)\n"
         "📈 `/stats` — Stato sistema, tick raccolti e invii gruppi\n"
@@ -446,15 +474,18 @@ def build_help_text() -> str:
 
 
 def format_broadcast_payload(raw_text: str) -> str:
-    if not state["pro_format_enabled"]:
+    with state_lock:
+        pro_fmt = bool(state["pro_format_enabled"])
+    if not pro_fmt:
         return raw_text
     now_str = datetime.now(TIMEZONE).strftime("%H:%M:%S")
     return f"📢 AGGIORNAMENTO ({now_str})\n━━━━━━━━━━━━━━━━━━━━\n{raw_text}"
 
 
 async def push_to_selected_groups(bot) -> tuple[int, int]:
-    broadcast_text = state["broadcast_text"]
-    selected_groups = state["selected_groups"]
+    with state_lock:
+        broadcast_text = state["broadcast_text"]
+        selected_groups = list(state["selected_groups"])
     if not broadcast_text or not selected_groups:
         return 0, 0
 
@@ -462,18 +493,21 @@ async def push_to_selected_groups(bot) -> tuple[int, int]:
     sent_ok = 0
     sent_err = 0
 
-    for gid_str in list(selected_groups):
+    for gid_str in selected_groups:
         try:
             await bot.send_message(chat_id=int(gid_str), text=payload)
             sent_ok += 1
-            state["total_group_sends"] += 1
+            with state_lock:
+                state["total_group_sends"] += 1
         except Exception as exc:
             sent_err += 1
-            state["total_group_errors"] += 1
+            with state_lock:
+                state["total_group_errors"] += 1
             print(f"Errore invio al gruppo {gid_str}: {exc}", flush=True)
 
     if sent_ok > 0 or sent_err > 0:
-        state["last_group_send_time"] = datetime.now(TIMEZONE).strftime("%H:%M:%S")
+        with state_lock:
+            state["last_group_send_time"] = datetime.now(TIMEZONE).strftime("%H:%M:%S")
         save_state()
     return sent_ok, sent_err
 
@@ -486,8 +520,12 @@ async def track_groups(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if chat and chat.type in ("group", "supergroup"):
         gid_str = str(chat.id)
         title = chat.title or f"Gruppo {gid_str}"
-        if state["known_groups"].get(gid_str) != title:
-            state["known_groups"][gid_str] = title
+        changed = False
+        with state_lock:
+            if state["known_groups"].get(gid_str) != title:
+                state["known_groups"][gid_str] = title
+                changed = True
+        if changed:
             save_state()
 
 
@@ -495,9 +533,10 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message or not update.effective_chat:
         return
     cid = update.effective_chat.id
-    if cid not in state["subscribed_chats"]:
-        state["subscribed_chats"].append(cid)
-        save_state()
+    with state_lock:
+        if cid not in state["subscribed_chats"]:
+            state["subscribed_chats"].append(cid)
+    save_state()
     await update.message.reply_text(
         build_welcome_text(),
         parse_mode="Markdown",
@@ -509,9 +548,10 @@ async def stop_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message or not update.effective_chat:
         return
     cid = update.effective_chat.id
-    if cid in state["subscribed_chats"]:
-        state["subscribed_chats"].remove(cid)
-        save_state()
+    with state_lock:
+        if cid in state["subscribed_chats"]:
+            state["subscribed_chats"].remove(cid)
+    save_state()
     await update.message.reply_text(
         "⏸️ *Avvisi automatici messi in pausa.*",
         parse_mode="Markdown",
@@ -526,30 +566,30 @@ async def sync_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await update.message.reply_text(
             "🎯 *Calibrazione Automatica MT5*\n"
             "Guarda il prezzo attuale di XAU/USD su MT5 e scrivi:\n"
-            "`/sync 3728.50` *(sostituendo con il numero che vedi su MT5)*",
+            "`/sync 3761.00` *(sostituendo con il numero che vedi su MT5)*",
             parse_mode="Markdown",
         )
         return
     try:
         mt5_price = float(context.args[0].replace(",", "."))
-        raw_price, _ = await asyncio.to_thread(fetch_raw_spot_xau)
+        raw_price, source = await asyncio.to_thread(fetch_raw_spot_xau)
         if raw_price is None:
             await update.message.reply_text("⚠️ Feed non raggiungibile ora, riprova tra qualche secondo.")
             return
-        new_offset = round(mt5_price - raw_price, 2)
-        state["price_offset"] = new_offset
-        save_state()
+        new_offset = set_offset(mt5_price - raw_price)
+        aligned_price = round(raw_price + new_offset, 2)
         await update.message.reply_text(
             f"✅ *Calibrazione completata!*\n"
+            f"• Fonte feed: `{source}`\n"
             f"• Prezzo grezzo feed: `{raw_price:.2f}`\n"
             f"• Prezzo MT5 inserito: `{mt5_price:.2f}`\n"
             f"• Nuovo offset salvato: `{new_offset:+.2f}`\n"
-            f"Ora il bot è allineato al tuo broker MT5.",
+            f"• Prezzo allineato ora: `{aligned_price:.2f}`",
             parse_mode="Markdown",
             reply_markup=main_keyboard(),
         )
     except ValueError:
-        await update.message.reply_text("⚠️ Inserisci un prezzo numerico valido, es. `/sync 3728.50`.", parse_mode="Markdown")
+        await update.message.reply_text("⚠️ Inserisci un prezzo numerico valido, es. `/sync 3761.00`.", parse_mode="Markdown")
 
 
 async def offset_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -557,31 +597,33 @@ async def offset_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         return
     if not context.args:
         await update.message.reply_text(
-            f"📐 Offset attuale: `{state['price_offset']:+.2f}`\nUsa `/offset +3.5` oppure `/sync PREZZO_MT5`.",
+            f"📐 Offset attuale: `{get_offset():+.2f}`\nUsa `/offset +30.0` oppure `/sync PREZZO_MT5`.",
             parse_mode="Markdown",
         )
         return
     try:
-        state["price_offset"] = round(float(context.args[0].replace(",", ".")), 2)
-        save_state()
+        new_val = set_offset(float(context.args[0].replace(",", ".")))
         await update.message.reply_text(
-            f"✅ Offset aggiornato a `{state['price_offset']:+.2f}`.",
+            f"✅ Offset aggiornato e salvato a `{new_val:+.2f}`.",
             parse_mode="Markdown",
             reply_markup=main_keyboard(),
         )
     except ValueError:
-        await update.message.reply_text("⚠️ Inserisci un numero valido, es. `/offset -2.5`.", parse_mode="Markdown")
+        await update.message.reply_text("⚠️ Inserisci un numero valido, es. `/offset +30.0`.", parse_mode="Markdown")
 
 
 async def risk_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message:
         return
     if len(context.args) < 2:
+        with state_lock:
+            sl_p = state["sl_points"]
+            tp_p = state["tp_points"]
         await update.message.reply_text(
             f"🛡️ *Impostazioni SL / TP attuali:*\n"
-            f"• Stop Loss: `{state['sl_points']} punti`\n"
-            f"• Take Profit: `{state['tp_points']} punti`\n\n"
-            f"Per modificarli scrivi ad esempio:\n`/risk 3.5 6.0`",
+            f"• Stop Loss: `{sl_p} punti`\n"
+            f"• Take Profit: `{tp_p} punti`\n\n"
+            f"Per modificarli scrivi ad esempio:\n`/risk 4.0 6.0`",
             parse_mode="Markdown",
         )
         return
@@ -590,11 +632,12 @@ async def risk_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         tp_p = abs(float(context.args[1].replace(",", ".")))
         if sl_p <= 0 or tp_p <= 0:
             raise ValueError
-        state["sl_points"] = round(sl_p, 2)
-        state["tp_points"] = round(tp_p, 2)
+        with state_lock:
+            state["sl_points"] = round(sl_p, 2)
+            state["tp_points"] = round(tp_p, 2)
         save_state()
         await update.message.reply_text(
-            f"✅ Parametri aggiornati: SL `{state['sl_points']} pt` | TP `{state['tp_points']} pt`.",
+            f"✅ Parametri aggiornati: SL `{round(sl_p, 2)} pt` | TP `{round(tp_p, 2)} pt`.",
             parse_mode="Markdown",
             reply_markup=main_keyboard(),
         )
@@ -623,9 +666,10 @@ async def scan_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message or not update.effective_chat:
         return
     cid = update.effective_chat.id
-    if cid not in state["subscribed_chats"]:
-        state["subscribed_chats"].append(cid)
-        save_state()
+    with state_lock:
+        if cid not in state["subscribed_chats"]:
+            state["subscribed_chats"].append(cid)
+    save_state()
     snap = await asyncio.to_thread(get_live_market_snapshot)
     if not snap:
         await update.message.reply_text(
@@ -640,23 +684,41 @@ async def scan_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     )
 
 
-async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not update.message or not update.effective_chat:
-        return
-    is_sub = update.effective_chat.id in state["subscribed_chats"]
-    msg = (
+def _format_stats_message(chat_id: int) -> str:
+    with state_lock:
+        is_sub = chat_id in state["subscribed_chats"]
+        off = float(state.get("price_offset", 0.0))
+        sl_p = state.get("sl_points", DEFAULT_SL_POINTS)
+        tp_p = state.get("tp_points", DEFAULT_TP_POINTS)
+        loop_on = bool(state.get("broadcast_active", False))
+        sel_c = len(state.get("selected_groups", []))
+        tot_c = len(state.get("known_groups", {}))
+        s_ok = state.get("total_group_sends", 0)
+        s_err = state.get("total_group_errors", 0)
+        last_t = state.get("last_group_send_time", "Mai")
+
+    return (
         "📈 *STATO & TELEMETRIA BOT PRO*\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
         f"• *Loop Segnali 1m:* {'ATTIVI ✅' if is_sub else 'IN PAUSA ⏸️'}\n"
         f"• *Tick live in memoria:* `{len(live_ticks)}/60`\n"
-        f"• *Offset MT5:* `{state['price_offset']:+.2f}`\n"
-        f"• *SL / TP:* `{state['sl_points']} pt` / `{state['tp_points']} pt`\n"
-        f"• *Loop Gruppi (5m):* {'ATTIVO 🟢' if state['broadcast_active'] else 'FERMO 🔴'}\n"
-        f"• *Gruppi:* `{len(state['selected_groups'])}/{len(state['known_groups'])}`\n"
-        f"• *Invii Gruppi:* `{state['total_group_sends']}` OK | `{state['total_group_errors']}` Errori\n"
-        f"• *Ultimo invio gruppi:* `{state['last_group_send_time']}`"
+        f"• *Offset MT5:* `{off:+.2f}`\n"
+        f"• *SL / TP:* `{sl_p} pt` / `{tp_p} pt`\n"
+        f"• *Loop Gruppi (5m):* {'ATTIVO 🟢' if loop_on else 'FERMO 🔴'}\n"
+        f"• *Gruppi:* `{sel_c}/{tot_c}`\n"
+        f"• *Invii Gruppi:* `{s_ok}` OK | `{s_err}` Errori\n"
+        f"• *Ultimo invio gruppi:* `{last_t}`"
     )
-    await update.message.reply_text(msg, parse_mode="Markdown", reply_markup=main_keyboard())
+
+
+async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or not update.effective_chat:
+        return
+    await update.message.reply_text(
+        _format_stats_message(update.effective_chat.id),
+        parse_mode="Markdown",
+        reply_markup=main_keyboard(),
+    )
 
 
 async def panel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -686,7 +748,8 @@ async def handle_private_text(update: Update, context: ContextTypes.DEFAULT_TYPE
         return
 
     if waiting_for_text:
-        state["broadcast_text"] = update.message.text
+        with state_lock:
+            state["broadcast_text"] = update.message.text
         waiting_for_text = False
         save_state()
         await update.message.reply_text(
@@ -719,12 +782,13 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         )
     elif data.startswith("toggle_"):
         gid_str = data.replace("toggle_", "")
-        selected = set(state["selected_groups"])
-        if gid_str in selected:
-            selected.discard(gid_str)
-        else:
-            selected.add(gid_str)
-        state["selected_groups"] = list(selected)
+        with state_lock:
+            selected = set(state["selected_groups"])
+            if gid_str in selected:
+                selected.discard(gid_str)
+            else:
+                selected.add(gid_str)
+            state["selected_groups"] = list(selected)
         save_state()
         await query.answer("Gruppo aggiornato")
         await query.message.edit_text(
@@ -732,7 +796,8 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             reply_markup=build_selector_keyboard(),
         )
     elif data == "select_all":
-        state["selected_groups"] = list(state["known_groups"].keys())
+        with state_lock:
+            state["selected_groups"] = list(state["known_groups"].keys())
         save_state()
         await query.answer("Tutti i gruppi selezionati")
         await query.message.edit_text(
@@ -740,7 +805,8 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             reply_markup=build_selector_keyboard(),
         )
     elif data == "select_none":
-        state["selected_groups"] = []
+        with state_lock:
+            state["selected_groups"] = []
         save_state()
         await query.answer("Selezione svuotata")
         await query.message.edit_text(
@@ -748,7 +814,8 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             reply_markup=build_selector_keyboard(),
         )
     elif data == "toggle_pro_fmt":
-        state["pro_format_enabled"] = not state["pro_format_enabled"]
+        with state_lock:
+            state["pro_format_enabled"] = not bool(state["pro_format_enabled"])
         save_state()
         await query.answer("Formato aggiornato")
         await query.message.edit_text(
@@ -756,9 +823,10 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             reply_markup=build_selector_keyboard(),
         )
     elif data == "reset_groups":
-        state["broadcast_active"] = False
-        state["known_groups"] = {}
-        state["selected_groups"] = []
+        with state_lock:
+            state["broadcast_active"] = False
+            state["known_groups"] = {}
+            state["selected_groups"] = []
         save_state()
         await query.answer("Lista gruppi resettata")
         await query.message.edit_text(
@@ -770,10 +838,13 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         waiting_for_text = True
         await query.message.reply_text("✍️ Invia ora il messaggio che vuoi far ripetere ogni 5 minuti:")
     elif data == "send_now_groups":
-        if not state["broadcast_text"]:
+        with state_lock:
+            has_text = bool(state["broadcast_text"])
+            has_groups = bool(state["selected_groups"])
+        if not has_text:
             await query.answer("⚠️ Prima imposta un testo!", show_alert=True)
             return
-        if not state["selected_groups"]:
+        if not has_groups:
             await query.answer("⚠️ Seleziona almeno un gruppo!", show_alert=True)
             return
         ok, err = await push_to_selected_groups(context.bot)
@@ -783,19 +854,26 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             reply_markup=build_selector_keyboard(),
         )
     elif data == "toggle_loop":
-        if not state["broadcast_active"]:
-            if not state["broadcast_text"]:
+        with state_lock:
+            is_active = bool(state["broadcast_active"])
+            has_text = bool(state["broadcast_text"])
+            has_groups = bool(state["selected_groups"])
+
+        if not is_active:
+            if not has_text:
                 await query.answer("⚠️ Prima imposta un testo con Scrivi testo!", show_alert=True)
                 return
-            if not state["selected_groups"]:
+            if not has_groups:
                 await query.answer("⚠️ Seleziona almeno un gruppo!", show_alert=True)
                 return
-            state["broadcast_active"] = True
+            with state_lock:
+                state["broadcast_active"] = True
             save_state()
             ok, err = await push_to_selected_groups(context.bot)
             await query.answer(f"✅ Loop 5m avviato! Primo invio: {ok} OK, {err} err", show_alert=True)
         else:
-            state["broadcast_active"] = False
+            with state_lock:
+                state["broadcast_active"] = False
             save_state()
             await query.answer("⏹️ Loop 5m fermato.", show_alert=True)
 
@@ -806,17 +884,19 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     elif data == "cmd_sync_help":
         await query.answer()
         await query.message.reply_text(
-            "🎯 *Come allineare al centesimo con MT5:*\n"
-            "Apri il grafico XAU/USD su MT5, leggi il prezzo esatto e scrivi qui:\n"
-            "`/sync 3728.50`\n"
-            "*(sostituendo 3728.50 con il prezzo che vedi ora sul tuo MT5)*",
+            "🎯 *Come allineare con MT5:*\n"
+            "Guarda il prezzo attuale di XAU/USD su MT5 e scrivi qui:\n"
+            "`/sync 3761.00`\n"
+            "oppure imposta direttamente lo scarto con:\n"
+            "`/offset +30.0`",
             parse_mode="Markdown",
         )
     elif data == "cmd_start":
         await query.answer("Loop segnali 1m attivo")
-        if chat_id not in state["subscribed_chats"]:
-            state["subscribed_chats"].append(chat_id)
-            save_state()
+        with state_lock:
+            if chat_id not in state["subscribed_chats"]:
+                state["subscribed_chats"].append(chat_id)
+        save_state()
         await query.message.reply_text(
             build_welcome_text(),
             parse_mode="Markdown",
@@ -824,9 +904,10 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         )
     elif data == "cmd_stop":
         await query.answer("Loop segnali 1m in pausa")
-        if chat_id in state["subscribed_chats"]:
-            state["subscribed_chats"].remove(chat_id)
-            save_state()
+        with state_lock:
+            if chat_id in state["subscribed_chats"]:
+                state["subscribed_chats"].remove(chat_id)
+        save_state()
         await query.message.reply_text(
             "⏸️ *Avvisi automatici messi in pausa.*",
             parse_mode="Markdown",
@@ -834,20 +915,11 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         )
     elif data == "cmd_stats":
         await query.answer()
-        is_sub = chat_id in state["subscribed_chats"]
-        msg = (
-            "📈 *STATO & TELEMETRIA BOT PRO*\n"
-            "━━━━━━━━━━━━━━━━━━━━\n"
-            f"• *Loop Segnali 1m:* {'ATTIVI ✅' if is_sub else 'IN PAUSA ⏸️'}\n"
-            f"• *Tick live in memoria:* `{len(live_ticks)}/60`\n"
-            f"• *Offset MT5:* `{state['price_offset']:+.2f}`\n"
-            f"• *SL / TP:* `{state['sl_points']} pt` / `{state['tp_points']} pt`\n"
-            f"• *Loop Gruppi (5m):* {'ATTIVO 🟢' if state['broadcast_active'] else 'FERMO 🔴'}\n"
-            f"• *Gruppi:* `{len(state['selected_groups'])}/{len(state['known_groups'])}`\n"
-            f"• *Invii Gruppi:* `{state['total_group_sends']}` OK | `{state['total_group_errors']}` Errori\n"
-            f"• *Ultimo invio gruppi:* `{state['last_group_send_time']}`"
+        await query.message.reply_text(
+            _format_stats_message(chat_id),
+            parse_mode="Markdown",
+            reply_markup=main_keyboard(),
         )
-        await query.message.reply_text(msg, parse_mode="Markdown", reply_markup=main_keyboard())
     elif data == "cmd_help":
         await query.answer()
         await query.message.reply_text(
@@ -871,9 +943,10 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         )
     elif data == "cmd_scan":
         await query.answer("Generazione segnale live...")
-        if chat_id not in state["subscribed_chats"]:
-            state["subscribed_chats"].append(chat_id)
-            save_state()
+        with state_lock:
+            if chat_id not in state["subscribed_chats"]:
+                state["subscribed_chats"].append(chat_id)
+        save_state()
         snap = await asyncio.to_thread(get_live_market_snapshot)
         if not snap:
             await query.message.reply_text(
@@ -895,7 +968,9 @@ async def scanner_loop(app) -> None:
     global last_signal_signature
     while True:
         await asyncio.sleep(CHECK_SECONDS)
-        if not state["subscribed_chats"]:
+        with state_lock:
+            subs = list(state["subscribed_chats"])
+        if not subs:
             continue
 
         try:
@@ -910,7 +985,7 @@ async def scanner_loop(app) -> None:
             last_signal_signature = sig
             msg = format_signal_message(snap)
 
-            for cid in list(state["subscribed_chats"]):
+            for cid in subs:
                 try:
                     await app.bot.send_message(
                         chat_id=cid,
@@ -927,7 +1002,11 @@ async def scanner_loop(app) -> None:
 async def broadcast_worker(app) -> None:
     while True:
         await asyncio.sleep(GROUP_INTERVAL_SECONDS)
-        if not state["broadcast_active"] or not state["broadcast_text"] or not state["selected_groups"]:
+        with state_lock:
+            active = bool(state["broadcast_active"])
+            has_text = bool(state["broadcast_text"])
+            has_groups = bool(state["selected_groups"])
+        if not active or not has_text or not has_groups:
             continue
         await push_to_selected_groups(app.bot)
 
@@ -937,9 +1016,9 @@ async def post_init(app) -> None:
         [
             BotCommand("start", "▶️ Avvia bot e attiva loop segnali 1m"),
             BotCommand("scan", "⚡ Genera subito segnale sul prezzo live"),
-            BotCommand("price", "💵 Prezzo XAU/USD istantaneo"),
-            BotCommand("sync", "🎯 Allinea al centesimo col prezzo MT5"),
-            BotCommand("offset", "📐 Regola offset manualmente"),
+            BotCommand("price", "💵 Prezzo grezzo, offset e prezzo MT5"),
+            BotCommand("sync", "🎯 Calcola offset col prezzo MT5"),
+            BotCommand("offset", "📐 Imposta offset manualmente"),
             BotCommand("risk", "🛡️ Imposta punti Stop Loss e Take Profit"),
             BotCommand("panel", "📣 Pannello gruppi (ogni 5m)"),
             BotCommand("stats", "📈 Telemetria e stato bot"),
@@ -973,7 +1052,7 @@ def main() -> None:
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE, handle_private_text))
     app.add_handler(CallbackQueryHandler(button_callback))
 
-    print("XAU/USD Live MT5 Signal Bot PRO avviato!", flush=True)
+    print("Bot XAU/USD MT5 avviato e pronto!", flush=True)
     app.run_polling(drop_pending_updates=True)
 
 
